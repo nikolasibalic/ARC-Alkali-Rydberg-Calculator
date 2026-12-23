@@ -296,7 +296,7 @@ class DivalentAtom(AlkaliAtom):
 
     def _databaseInit(self):
         self.conn = sqlite3.connect(
-            os.path.join(self.dataFolder, self.precalculatedDB)
+            os.path.join(self.dataFolder, self.precalculatedDB), timeout=30
         )
         c = self.conn.cursor()
 
@@ -464,42 +464,7 @@ class DivalentAtom(AlkaliAtom):
         return dipoleElement
 
     def _readLiteratureValues(self):
-        # clear previously saved results, since literature file
-        # might have been updated in the meantime
-        c = self.conn.cursor()
-        c.execute("""DROP TABLE IF EXISTS literatureDME""")
-        c.execute(
-            """SELECT COUNT(*) FROM sqlite_master
-                        WHERE type='table' AND name='literatureDME';"""
-        )
-        if c.fetchone()[0] == 0:
-            # create table
-            c.execute(
-                """CREATE TABLE IF NOT EXISTS literatureDME
-             (n1 TINYINT UNSIGNED, l1 TINYINT UNSIGNED, j1 TINYINT UNSIGNED,
-             n2 TINYINT UNSIGNED, l2 TINYINT UNSIGNED, j2 TINYINT UNSIGNED,
-             s TINYINT UNSIGNED,
-             dme DOUBLE,
-             typeOfSource TINYINT,
-             errorEstimate DOUBLE,
-             comment TINYTEXT,
-             ref TINYTEXT,
-             refdoi TINYTEXT
-            );"""
-            )
-            c.execute(
-                """CREATE INDEX compositeIndex
-            ON literatureDME (n1,l1,j1,n2,l2,j2,s); """
-            )
-        self.conn.commit()
-
-        if self.literatureDMEfilename == "":
-            return 0  # no file specified for literature values
-
-        try:
-            fn = open(
-                os.path.join(self.dataFolder, self.literatureDMEfilename), "r"
-            )
+        def parse(fn):
             dialect = csv.Sniffer().sniff(fn.read(2024), delimiters=";,\t")
             fn.seek(0)
             data = csv.reader(fn, dialect, quotechar='"')
@@ -580,32 +545,32 @@ class DivalentAtom(AlkaliAtom):
                         ]
                     )
                 i += 1
-            fn.close()
 
-            try:
-                if i > 1:
-                    c.executemany(
-                        """INSERT INTO literatureDME
-                                        VALUES (?,?,?, ?,?,?,?
-                                                ?,?,?,?,?,?)""",
-                        literatureDME,
-                    )
-                    self.conn.commit()
+            return literatureDME
 
-            except sqlite3.Error as e:
-                print(
-                    "Error while loading precalculated values into the database"
-                )
-                print(e)
-                print(literatureDME)
-                exit()
-
-        except IOError as e:
-            print(
-                "Error reading literature values File "
-                + self.literatureDMEfilename
+        try:
+            self._updateReferenceTable(
+                "literatureDME",
+                """n1 TINYINT UNSIGNED, l1 TINYINT UNSIGNED,
+                j1 TINYINT UNSIGNED,
+                n2 TINYINT UNSIGNED, l2 TINYINT UNSIGNED,
+                j2 TINYINT UNSIGNED,
+                s TINYINT UNSIGNED,
+                dme DOUBLE,
+                typeOfSource TINYINT,
+                errorEstimate DOUBLE,
+                comment TINYTEXT,
+                ref TINYTEXT,
+                refdoi TINYTEXT""",
+                "compositeIndex",
+                "n1,l1,j1,n2,l2,j2,s",
+                self.literatureDMEfilename,
+                parse,
             )
+        except sqlite3.Error as e:
+            print("Error while loading precalculated values into the database")
             print(e)
+            exit()
 
     def getLiteratureDME(self, n1, l1, j1, n2, l2, j2, s=0):
         """

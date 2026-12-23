@@ -17,6 +17,8 @@ from __future__ import division, print_function, absolute_import
 from arc._database import sqlite3, UsedModulesARC
 import csv
 import gzip
+import hashlib
+import io
 from math import exp, sqrt
 import mpmath
 from mpmath import angerj
@@ -58,6 +60,13 @@ import pickle
 
 DPATH = os.path.join(os.path.expanduser("~"), ".arc-data")
 __arc_data_version__ = 13
+
+# ARC stores the literature and HFS values from the CSV files in the database,
+# and builds these tables again only when their input changes. Increase this
+# number when you change the code that converts the CSV rows (the columns, the
+# conversion formula or the order of the two states), so that ARC replaces the
+# tables that an earlier version stored.
+_REFERENCE_TABLE_SCHEMA = 1
 
 __all__ = [
     "AlkaliAtom",
@@ -379,7 +388,112 @@ class AlkaliAtom(object):
     def _databaseInit(self):
         # SQL connection and cursor
         self.conn = sqlite3.connect(
-            os.path.join(self.dataFolder, self.precalculatedDB)
+            os.path.join(self.dataFolder, self.precalculatedDB), timeout=30
+        )
+
+    def _existsInDatabase(self, name):
+        """Returns True if the database has a table or index of this name."""
+        return (
+            self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name=?", (name,)
+            ).fetchone()
+            is not None
+        )
+
+    def _insertRows(self, table, rows):
+        if len(rows) > 0:
+            self.conn.executemany(
+                "INSERT INTO %s VALUES (%s)"
+                % (table, ",".join("?" * len(rows[0]))),
+                rows,
+            )
+
+    def _replaceTable(self, table, columns, rows, isCurrent, index=None):
+        """
+        Replaces a table that ARC can build again from its data files.
+
+        The method drops, creates and fills the table in one transaction, so
+        other processes see either the complete old table or the complete new
+        one.
+
+        Args:
+            table (str): name of the table
+            columns (str): SQL column definitions
+            rows (list): rows of the new table
+            isCurrent (callable): returns True if the table is up to date.
+                The method calls it again after it has locked the database,
+                because another process may have replaced the table first.
+            index (tuple): optional name of an index and the columns that it
+                covers
+        """
+        with self.conn:  # commits at the end, or rolls back after an error
+            # Python's sqlite3 does not start a transaction before DROP or
+            # CREATE, so start one here
+            self.conn.execute("BEGIN IMMEDIATE")
+            if isCurrent():
+                return
+            self.conn.execute("DROP TABLE IF EXISTS %s" % table)
+            self.conn.execute("CREATE TABLE %s (%s)" % (table, columns))
+            if index is not None:
+                self.conn.execute(
+                    "CREATE INDEX %s ON %s (%s)" % (index[0], table, index[1])
+                )
+            self._insertRows(table, rows)
+
+    def _updateReferenceTable(
+        self, table, columns, indexName, indexColumns, fileName, parseRows
+    ):
+        """
+        Builds a table from a CSV file in the data folder, unless the database
+        already has the table that ARC built from the same file.
+
+        The name of the table's index ends with a hash of the input. SQLite
+        drops the index together with the table, so the hash cannot remain
+        after something else has dropped the table. An older version of ARC
+        that uses the same database does that.
+
+        Args:
+            table (str): name of the table
+            columns (str): SQL column definitions
+            indexName (str): first part of the index name
+            indexColumns (str): comma separated columns that the index covers
+            fileName (str): CSV file in the data folder, or an empty string
+            parseRows (callable): converts the open file into a list of rows
+        """
+        content = b""
+        if fileName != "":
+            try:
+                with open(os.path.join(self.dataFolder, fileName), "rb") as f:
+                    content = f.read()
+            except IOError as e:
+                print("Error reading literature values File " + fileName)
+                print(e)
+                content = None
+
+        stamp = hashlib.sha256(
+            b"%d:%d:%d:"
+            % (
+                _REFERENCE_TABLE_SCHEMA,
+                __arc_data_version__,
+                content is not None,
+            )
+            + (content or b"")
+        ).hexdigest()[:16]
+        index = "%s_%s" % (indexName, stamp)
+
+        def isCurrent():
+            return self._existsInDatabase(index)
+
+        if isCurrent():
+            return
+
+        # read the CSV file before locking the database
+        rows = []
+        if fileName != "" and content is not None:
+            rows = parseRows(io.TextIOWrapper(io.BytesIO(content)))
+
+        self._replaceTable(
+            table, columns, rows, isCurrent, (index, indexColumns)
         )
 
     def getPressure(self, temperature: float) -> float:
@@ -2310,38 +2424,7 @@ class AlkaliAtom(object):
         return sqrt(8.0 * C_k * temperature / (pi * self.mass))
 
     def _readHFSdata(self):
-        c = self.conn.cursor()
-        c.execute("""DROP TABLE IF EXISTS hfsDataAB""")
-        c.execute(
-            """SELECT COUNT(*) FROM sqlite_master
-                 WHERE type='table' AND name='hfsDataAB';"""
-        )
-        if c.fetchone()[0] == 0:
-            # create table
-            c.execute(
-                """CREATE TABLE IF NOT EXISTS hfsDataAB
-                (n TINYINT UNSIGNED, l TINYINT UNSIGNED, j_x2 TINYINT UNSIGNED,
-                hfsA DOUBLE, hfsB DOUBLE,
-                errorA DOUBLE, errorB DOUBLE,
-                typeOfSource TINYINT,
-                comment TINYTEXT,
-                ref TINYTEXT,
-                refdoi TINYTEXT
-                );"""
-            )
-            c.execute(
-                """CREATE INDEX compositeIndexHFS
-                ON hfsDataAB (n,l,j_x2);"""
-            )
-        self.conn.commit()
-
-        if self.hyperfineStructureData == "":
-            return 0  # no file specified for literature values
-
-        try:
-            fn = open(
-                os.path.join(self.dataFolder, self.hyperfineStructureData), "r"
-            )
+        def parse(fn):
             dialect = csv.Sniffer().sniff(fn.read(2024), delimiters=";,\t")
             fn.seek(0)
             data = csv.reader(fn, dialect, quotechar='"')
@@ -2380,69 +2463,30 @@ class AlkaliAtom(object):
                     )
                 count += 1
 
-            fn.close()
-            try:
-                if count > 1:
-                    c.executemany(
-                        """INSERT INTO hfsDataAB
-                                        VALUES (?,?,?,?,?,
-                                                ?, ?,
-                                                ?,?,?,?)""",
-                        literatureHFS,
-                    )
-                    self.conn.commit()
-            except sqlite3.Error as e:
-                if count > 0:
-                    print(
-                        "Error while loading precalculated values "
-                        "into the database"
-                    )
-                    print(e)
-                    return
+            return literatureHFS
 
-        except IOError as e:
-            print(
-                "Error reading literature values File "
-                + self.hyperfineStructureData
+        try:
+            self._updateReferenceTable(
+                "hfsDataAB",
+                """n TINYINT UNSIGNED, l TINYINT UNSIGNED,
+                j_x2 TINYINT UNSIGNED,
+                hfsA DOUBLE, hfsB DOUBLE,
+                errorA DOUBLE, errorB DOUBLE,
+                typeOfSource TINYINT,
+                comment TINYTEXT,
+                ref TINYTEXT,
+                refdoi TINYTEXT""",
+                "compositeIndexHFS",
+                "n,l,j_x2",
+                self.hyperfineStructureData,
+                parse,
             )
+        except sqlite3.Error as e:
+            print("Error while loading precalculated values into the database")
             print(e)
 
     def _readLiteratureValues(self):
-        # clear previously saved results, since literature file
-        # might have been updated in the meantime
-        c = self.conn.cursor()
-        c.execute("""DROP TABLE IF EXISTS literatureDME""")
-        c.execute(
-            """SELECT COUNT(*) FROM sqlite_master
-                        WHERE type='table' AND name='literatureDME';"""
-        )
-        if c.fetchone()[0] == 0:
-            # create table
-            c.execute(
-                """CREATE TABLE IF NOT EXISTS literatureDME
-             (n1 TINYINT UNSIGNED, l1 TINYINT UNSIGNED, j1_x2 TINYINT UNSIGNED,
-             n2 TINYINT UNSIGNED, l2 TINYINT UNSIGNED, j2_x2 TINYINT UNSIGNED,
-             dme DOUBLE,
-             typeOfSource TINYINT,
-             errorEstimate DOUBLE,
-             comment TINYTEXT,
-             ref TINYTEXT,
-             refdoi TINYTEXT
-            );"""
-            )
-            c.execute(
-                """CREATE INDEX compositeIndex
-            ON literatureDME (n1,l1,j1_x2,n2,l2,j2_x2); """
-            )
-        self.conn.commit()
-
-        if self.literatureDMEfilename == "":
-            return 0  # no file specified for literature values
-
-        try:
-            fn = open(
-                os.path.join(self.dataFolder, self.literatureDMEfilename), "r"
-            )
+        def parse(fn):
             dialect = csv.Sniffer().sniff(fn.read(2024), delimiters=";,\t")
             fn.seek(0)
             data = csv.reader(fn, dialect, quotechar='"')
@@ -2505,32 +2549,31 @@ class AlkaliAtom(object):
                         ]
                     )
                 i += 1
-            fn.close()
 
-            try:
-                if i > 1:
-                    c.executemany(
-                        """INSERT INTO literatureDME
-                                        VALUES (?,?,?,?,?,?,?,
-                                                ?,?,?,?,?)""",
-                        literatureDME,
-                    )
-                    self.conn.commit()
-            except sqlite3.Error as e:
-                if i > 0:
-                    print(
-                        "Error while loading precalculated values "
-                        "into the database"
-                    )
-                    print(e)
-                    exit()
+            return literatureDME
 
-        except IOError as e:
-            print(
-                "Error reading literature values File "
-                + self.literatureDMEfilename
+        try:
+            self._updateReferenceTable(
+                "literatureDME",
+                """n1 TINYINT UNSIGNED, l1 TINYINT UNSIGNED,
+                j1_x2 TINYINT UNSIGNED,
+                n2 TINYINT UNSIGNED, l2 TINYINT UNSIGNED,
+                j2_x2 TINYINT UNSIGNED,
+                dme DOUBLE,
+                typeOfSource TINYINT,
+                errorEstimate DOUBLE,
+                comment TINYTEXT,
+                ref TINYTEXT,
+                refdoi TINYTEXT""",
+                "compositeIndex",
+                "n1,l1,j1_x2,n2,l2,j2_x2",
+                self.literatureDMEfilename,
+                parse,
             )
+        except sqlite3.Error as e:
+            print("Error while loading precalculated values into the database")
             print(e)
+            exit()
 
     def getLiteratureDME(
         self,
