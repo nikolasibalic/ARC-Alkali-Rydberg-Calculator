@@ -244,7 +244,6 @@ class AlkaliAtom(object):
         self.preferQuantumDefects = preferQuantumDefects
 
         self._databaseInit()
-        c = self.conn.cursor()
 
         if self.cpp_numerov:
             from .arc_c_extensions import NumerovWavefunction
@@ -274,27 +273,16 @@ class AlkaliAtom(object):
                 print(e)
         # save to SQLite database
         try:
-            c.execute(
-                """SELECT COUNT(*) FROM sqlite_master
-                            WHERE type='table' AND name='dipoleME';"""
+            self._createMatrixElementTable(
+                "dipoleME",
+                """n1 TINYINT UNSIGNED, l1 TINYINT UNSIGNED,
+                j1_x2 TINYINT UNSIGNED,
+                n2 TINYINT UNSIGNED, l2 TINYINT UNSIGNED,
+                j2_x2 TINYINT UNSIGNED,
+                dme DOUBLE,
+                PRIMARY KEY (n1,l1,j1_x2,n2,l2,j2_x2)""",
+                data,
             )
-            if c.fetchone()[0] == 0:
-                # create table
-                c.execute(
-                    """CREATE TABLE IF NOT EXISTS dipoleME
-                 (n1 TINYINT UNSIGNED, l1 TINYINT UNSIGNED,
-                 j1_x2 TINYINT UNSIGNED,
-                 n2 TINYINT UNSIGNED, l2 TINYINT UNSIGNED,
-                 j2_x2 TINYINT UNSIGNED,
-                 dme DOUBLE,
-                 PRIMARY KEY (n1,l1,j1_x2,n2,l2,j2_x2)
-                ) """
-                )
-                if len(data) > 0:
-                    c.executemany(
-                        "INSERT INTO dipoleME VALUES (?,?,?,?,?,?,?)", data
-                    )
-                self.conn.commit()
         except sqlite3.Error as e:
             print("Error while loading precalculated values into the database")
             print(e)
@@ -326,27 +314,16 @@ class AlkaliAtom(object):
                 print(e)
         # save to SQLite database
         try:
-            c.execute(
-                """SELECT COUNT(*) FROM sqlite_master
-                            WHERE type='table' AND name='quadrupoleME';"""
+            self._createMatrixElementTable(
+                "quadrupoleME",
+                """n1 TINYINT UNSIGNED, l1 TINYINT UNSIGNED,
+                j1_x2 TINYINT UNSIGNED,
+                n2 TINYINT UNSIGNED, l2 TINYINT UNSIGNED,
+                j2_x2 TINYINT UNSIGNED,
+                qme DOUBLE,
+                PRIMARY KEY (n1,l1,j1_x2,n2,l2,j2_x2)""",
+                data,
             )
-            if c.fetchone()[0] == 0:
-                # create table
-                c.execute(
-                    """CREATE TABLE IF NOT EXISTS quadrupoleME
-                 (n1 TINYINT UNSIGNED, l1 TINYINT UNSIGNED,
-                 j1_x2 TINYINT UNSIGNED,
-                 n2 TINYINT UNSIGNED, l2 TINYINT UNSIGNED,
-                 j2_x2 TINYINT UNSIGNED,
-                 qme DOUBLE,
-                 PRIMARY KEY (n1,l1,j1_x2,n2,l2,j2_x2)
-                ) """
-                )
-                if len(data) > 0:
-                    c.executemany(
-                        "INSERT INTO quadrupoleME VALUES (?,?,?,?,?,?,?)", data
-                    )
-                self.conn.commit()
         except sqlite3.Error as e:
             print("Error while loading precalculated values into the database")
             print(e)
@@ -407,6 +384,27 @@ class AlkaliAtom(object):
                 % (table, ",".join("?" * len(rows[0]))),
                 rows,
             )
+
+    def _createMatrixElementTable(self, table, columns, rows):
+        """
+        Creates and fills a table of matrix elements, unless it exists.
+
+        An existing table also holds the values that the user has calculated,
+        so this method never changes it.
+
+        Args:
+            table (str): name of the table
+            columns (str): SQL column definitions
+            rows (list): precalculated values that come with ARC
+        """
+        if self._existsInDatabase(table):
+            return
+        with self.conn:  # commits at the end, or rolls back after an error
+            self.conn.execute("BEGIN IMMEDIATE")
+            # another process may have created the table in the meantime
+            if not self._existsInDatabase(table):
+                self.conn.execute("CREATE TABLE %s (%s)" % (table, columns))
+                self._insertRows(table, rows)
 
     def _replaceTable(self, table, columns, rows, isCurrent, index=None):
         """
@@ -1210,7 +1208,7 @@ class AlkaliAtom(object):
         )
 
         c.execute(
-            """ INSERT INTO dipoleME VALUES (?,?,?, ?,?,?, ?)""",
+            """ INSERT OR IGNORE INTO dipoleME VALUES (?,?,?, ?,?,?, ?)""",
             [n1, l1, j1_x2, n2, l2, j2_x2, dipoleElement],
         )
 
@@ -1315,7 +1313,7 @@ class AlkaliAtom(object):
         )
 
         c.execute(
-            """ INSERT INTO quadrupoleME VALUES (?,?,?,?,?,?, ?)""",
+            """ INSERT OR IGNORE INTO quadrupoleME VALUES (?,?,?,?,?,?, ?)""",
             [n1, l1, j1_x2, n2, l2, j2_x2, quadrupoleElement],
         )
 
