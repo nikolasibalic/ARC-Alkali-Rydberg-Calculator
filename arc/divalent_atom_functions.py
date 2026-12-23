@@ -116,6 +116,11 @@ class DivalentAtom(AlkaliAtom):
     #: quantum defect fitting range.
     energyLevelsExtrapolated = False
 
+    _energyLevelColumns = """n TINYINT UNSIGNED, l TINYINT UNSIGNED,
+        j TINYINT UNSIGNED, s TINYINT UNSIGNED,
+        energy DOUBLE,
+        PRIMARY KEY (n, l, j, s)"""
+
     def __init__(self, preferQuantumDefects=True, cpp_numerov=True):
         UsedModulesARC.divalent_atoms = True
 
@@ -123,7 +128,6 @@ class DivalentAtom(AlkaliAtom):
         self.preferQuantumDefects = preferQuantumDefects
 
         self._databaseInit()
-        c = self.conn.cursor()
 
         if self.cpp_numerov:
             from .arc_c_extensions import NumerovWavefunction
@@ -154,27 +158,16 @@ class DivalentAtom(AlkaliAtom):
                 print(e)
         # save to SQLite database
         try:
-            c.execute(
-                """SELECT COUNT(*) FROM sqlite_master
-                            WHERE type='table' AND name='dipoleME';"""
+            self._createMatrixElementTable(
+                "dipoleME",
+                """n1 TINYINT UNSIGNED, l1 TINYINT UNSIGNED,
+                j1 TINYINT UNSIGNED,
+                n2 TINYINT UNSIGNED, l2 TINYINT UNSIGNED,
+                j2 TINYINT UNSIGNED, s TINYINT UNSIGNED,
+                dme DOUBLE,
+                PRIMARY KEY (n1,l1,j1,n2,l2,j2,s)""",
+                data,
             )
-            if c.fetchone()[0] == 0:
-                # create table
-                c.execute(
-                    """CREATE TABLE IF NOT EXISTS dipoleME
-                 (n1 TINYINT UNSIGNED, l1 TINYINT UNSIGNED,
-                 j1 TINYINT UNSIGNED,
-                 n2 TINYINT UNSIGNED, l2 TINYINT UNSIGNED,
-                 j2 TINYINT UNSIGNED, s TINYINT UNSIGNED,
-                 dme DOUBLE,
-                 PRIMARY KEY (n1,l1,j1,n2,l2,j2,s)
-                ) """
-                )
-                if len(data) > 0:
-                    c.executemany(
-                        "INSERT INTO dipoleME VALUES (?,?,?,?,?,?,?,?)", data
-                    )
-                self.conn.commit()
         except sqlite3.Error as e:
             print("Error while loading precalculated values into the database")
             print(e)
@@ -206,33 +199,22 @@ class DivalentAtom(AlkaliAtom):
                 print(e)
         # save to SQLite database
         try:
-            c.execute(
-                """SELECT COUNT(*) FROM sqlite_master
-                            WHERE type='table' AND name='quadrupoleME';"""
+            self._createMatrixElementTable(
+                "quadrupoleME",
+                """n1 TINYINT UNSIGNED, l1 TINYINT UNSIGNED,
+                j1 TINYINT UNSIGNED,
+                n2 TINYINT UNSIGNED, l2 TINYINT UNSIGNED,
+                j2 TINYINT UNSIGNED, s TINYINT UNSIGNED,
+                qme DOUBLE,
+                PRIMARY KEY (n1,l1,j1,n2,l2,j2,s)""",
+                data,
             )
-            if c.fetchone()[0] == 0:
-                # create table
-                c.execute(
-                    """CREATE TABLE IF NOT EXISTS quadrupoleME
-                 (n1 TINYINT UNSIGNED, l1 TINYINT UNSIGNED,
-                 j1 TINYINT UNSIGNED,
-                 n2 TINYINT UNSIGNED, l2 TINYINT UNSIGNED,
-                 j2 TINYINT UNSIGNED, s TINYINT UNSIGNED,
-                 qme DOUBLE,
-                 PRIMARY KEY (n1,l1,j1,n2,l2,j2,s)
-                ) """
-                )
-                if len(data) > 0:
-                    c.executemany(
-                        "INSERT INTO quadrupoleME VALUES (?,?,?,?,?,?,?,?)",
-                        data,
-                    )
-                self.conn.commit()
         except sqlite3.Error as e:
             print("Error while loading precalculated values into the database")
             print(e)
             exit()
 
+        levels = []
         if self.levelDataFromNIST == "":
             print(
                 "NIST level data file not specified."
@@ -242,24 +224,61 @@ class DivalentAtom(AlkaliAtom):
             levels = self._parseLevelsFromNIST(
                 os.path.join(self.dataFolder, self.levelDataFromNIST)
             )
-            br = 0
-            while br < len(levels):
-                self._addEnergy(*levels[br])
-                br = br + 1
-            try:
-                self.conn.commit()
-            except sqlite3.Error as e:
-                print(
-                    "Error while loading precalculated values into the database"
-                )
-                print(e)
-                exit()
+        self._storeEnergyLevels(levels)
 
         self._readLiteratureValues()
 
     def _parseLevelsFromNIST(self, fileData):
         data = np.loadtxt(fileData, delimiter=",", usecols=(0, 1, 3, 2, 4))
         return data
+
+    def _energyLevelRow(self, n, l, j, s, energy):
+        """Converts a level from the data file into a row of energyLevel."""
+        return (
+            round(n),
+            round(l),
+            round(j),
+            round(s),
+            float(
+                energy
+                * 1.0e2
+                * physical_constants[
+                    "inverse meter-electron volt relationship"
+                ][0]
+                - self.ionisationEnergy
+            ),
+        )
+
+    def _storeEnergyLevels(self, levels):
+        """
+        Writes the levels to the database, unless it already holds them.
+
+        This method compares the stored rows with the new ones, so it notices
+        a change of the data file, of the ionisation energy or of a physical
+        constant.
+
+        Args:
+            levels (list): rows (n, l, j, s, energy) from the data file
+        """
+        rows = [self._energyLevelRow(*level) for level in levels]
+        for row in rows:
+            self.NISTdataLevels = max(self.NISTdataLevels, row[0])
+
+        def isCurrent():
+            # an older version of ARC may have just dropped the table
+            return self._existsInDatabase("energyLevel") and set(
+                self.conn.execute("SELECT * FROM energyLevel")
+            ) == set(rows)
+
+        try:
+            if not isCurrent():
+                self._replaceTable(
+                    "energyLevel", self._energyLevelColumns, rows, isCurrent
+                )
+        except sqlite3.Error as e:
+            print("Error while loading precalculated values into the database")
+            print(e)
+            exit()
 
     def _addEnergy(self, n, l, j, s, energy):
         """
@@ -275,48 +294,24 @@ class DivalentAtom(AlkaliAtom):
             s: spin quantum number
             energy: energy in cm^-1 relative to the ground state
         """
-        c = self.conn.cursor()
-        c.execute(
-            "INSERT INTO energyLevel VALUES (?,?,?,?,?)",
-            (
-                round(n),
-                round(l),
-                round(j),
-                round(s),
-                energy
-                * 1.0e2
-                * physical_constants[
-                    "inverse meter-electron volt relationship"
-                ][0]
-                - self.ionisationEnergy,
-            ),
+        row = self._energyLevelRow(n, l, j, s, energy)
+        # replace, because a level that a subclass adds stays in the database
+        # until the next atom stores the levels again
+        self.conn.execute(
+            "INSERT OR REPLACE INTO energyLevel VALUES (?,?,?,?,?)", row
         )
-        self.NISTdataLevels = max(self.NISTdataLevels, round(n))
+        self.NISTdataLevels = max(self.NISTdataLevels, row[0])
         # saves energy in eV
 
     def _databaseInit(self):
         self.conn = sqlite3.connect(
-            os.path.join(self.dataFolder, self.precalculatedDB)
+            os.path.join(self.dataFolder, self.precalculatedDB), timeout=30
         )
-        c = self.conn.cursor()
-
         # create space for storing NIST/literature energy levels
-        c.execute(
-            """SELECT COUNT(*) FROM sqlite_master
-                        WHERE type='table' AND name='energyLevel';"""
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS energyLevel (%s)"
+            % self._energyLevelColumns
         )
-        if c.fetchone()[0] != 0:
-            c.execute("""DROP TABLE energyLevel""")
-        # create fresh table
-        c.execute(
-            """CREATE TABLE IF NOT EXISTS energyLevel
-             (n TINYINT UNSIGNED, l TINYINT UNSIGNED, j TINYINT UNSIGNED,
-             s TINYINT UNSIGNED,
-             energy DOUBLE,
-             PRIMARY KEY (n, l, j, s)
-            ) """
-        )
-
         self.conn.commit()
 
     def getEnergy(self, n, l, j, s=None):
@@ -456,7 +451,7 @@ class DivalentAtom(AlkaliAtom):
         )
 
         c.execute(
-            """ INSERT INTO dipoleME VALUES (?,?,?, ?,?,?, ?, ?)""",
+            """ INSERT OR IGNORE INTO dipoleME VALUES (?,?,?, ?,?,?, ?, ?)""",
             [n1, l1, j1, n2, l2, j2, s, dipoleElement],
         )
         self.conn.commit()
@@ -464,42 +459,7 @@ class DivalentAtom(AlkaliAtom):
         return dipoleElement
 
     def _readLiteratureValues(self):
-        # clear previously saved results, since literature file
-        # might have been updated in the meantime
-        c = self.conn.cursor()
-        c.execute("""DROP TABLE IF EXISTS literatureDME""")
-        c.execute(
-            """SELECT COUNT(*) FROM sqlite_master
-                        WHERE type='table' AND name='literatureDME';"""
-        )
-        if c.fetchone()[0] == 0:
-            # create table
-            c.execute(
-                """CREATE TABLE IF NOT EXISTS literatureDME
-             (n1 TINYINT UNSIGNED, l1 TINYINT UNSIGNED, j1 TINYINT UNSIGNED,
-             n2 TINYINT UNSIGNED, l2 TINYINT UNSIGNED, j2 TINYINT UNSIGNED,
-             s TINYINT UNSIGNED,
-             dme DOUBLE,
-             typeOfSource TINYINT,
-             errorEstimate DOUBLE,
-             comment TINYTEXT,
-             ref TINYTEXT,
-             refdoi TINYTEXT
-            );"""
-            )
-            c.execute(
-                """CREATE INDEX compositeIndex
-            ON literatureDME (n1,l1,j1,n2,l2,j2,s); """
-            )
-        self.conn.commit()
-
-        if self.literatureDMEfilename == "":
-            return 0  # no file specified for literature values
-
-        try:
-            fn = open(
-                os.path.join(self.dataFolder, self.literatureDMEfilename), "r"
-            )
+        def parse(fn):
             dialect = csv.Sniffer().sniff(fn.read(2024), delimiters=";,\t")
             fn.seek(0)
             data = csv.reader(fn, dialect, quotechar='"')
@@ -580,32 +540,32 @@ class DivalentAtom(AlkaliAtom):
                         ]
                     )
                 i += 1
-            fn.close()
 
-            try:
-                if i > 1:
-                    c.executemany(
-                        """INSERT INTO literatureDME
-                                        VALUES (?,?,?, ?,?,?,?
-                                                ?,?,?,?,?,?)""",
-                        literatureDME,
-                    )
-                    self.conn.commit()
+            return literatureDME
 
-            except sqlite3.Error as e:
-                print(
-                    "Error while loading precalculated values into the database"
-                )
-                print(e)
-                print(literatureDME)
-                exit()
-
-        except IOError as e:
-            print(
-                "Error reading literature values File "
-                + self.literatureDMEfilename
+        try:
+            self._updateReferenceTable(
+                "literatureDME",
+                """n1 TINYINT UNSIGNED, l1 TINYINT UNSIGNED,
+                j1 TINYINT UNSIGNED,
+                n2 TINYINT UNSIGNED, l2 TINYINT UNSIGNED,
+                j2 TINYINT UNSIGNED,
+                s TINYINT UNSIGNED,
+                dme DOUBLE,
+                typeOfSource TINYINT,
+                errorEstimate DOUBLE,
+                comment TINYTEXT,
+                ref TINYTEXT,
+                refdoi TINYTEXT""",
+                "compositeIndex",
+                "n1,l1,j1,n2,l2,j2,s",
+                self.literatureDMEfilename,
+                parse,
             )
+        except sqlite3.Error as e:
+            print("Error while loading precalculated values into the database")
             print(e)
+            exit()
 
     def getLiteratureDME(self, n1, l1, j1, n2, l2, j2, s=0):
         """
@@ -775,7 +735,7 @@ class DivalentAtom(AlkaliAtom):
         )
 
         c.execute(
-            """ INSERT INTO quadrupoleME VALUES (?,?,?, ?,?,?,?, ?)""",
+            """ INSERT OR IGNORE INTO quadrupoleME VALUES (?,?,?, ?,?,?,?, ?)""",
             [n1, l1, j1, n2, l2, j2, s, quadrupoleElement],
         )
         self.conn.commit()
